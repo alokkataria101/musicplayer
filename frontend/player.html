@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raag Sync Player</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #10131b; color: #eef0f7; }
+    body { max-width: 760px; margin: 0 auto; padding: 2rem 1.2rem; }
+    .card { background: #1b2030; border: 1px solid #30384c; border-radius: 14px; padding: 1.2rem; margin: 1rem 0; }
+    .muted { color: #abb2c4; } #cue { font-size: 1.4rem; min-height: 3.5rem; }
+    button { border: 0; border-radius: 8px; padding: .65rem .9rem; font: inherit; background: #a9e3cb; color: #14251e; cursor: pointer; font-weight: 700; }
+    audio { width: 100%; } #error { color: #ff9a9a; }
+  </style>
+</head>
+<body>
+  <h1 id="title">Raag Sync Player</h1>
+  <p id="subtitle" class="muted">Connecting to the shared studio clock…</p>
+  <section class="card">
+    <button id="enable" type="button">Enable synced playback</button>
+    <audio id="audio" controls preload="auto"></audio>
+    <p id="cue"></p>
+    <p id="cue-time" class="muted"></p>
+    <button id="speak" type="button" hidden>Speak cues: off</button>
+    <p id="error"></p>
+  </section>
+  <p><a href="/">Open Raag Sync Studio</a></p>
+  <script>
+    const [, sessionId, stem] = location.pathname.split("/");
+    const mode = new URLSearchParams(location.search).get("mode") || "audio";
+    const audio = document.querySelector("#audio");
+    const cueView = document.querySelector("#cue");
+    const cueTime = document.querySelector("#cue-time");
+    const errorView = document.querySelector("#error");
+    const context = new (window.AudioContext || window.webkitAudioContext)();
+    let socket;
+    let clockOffsetMs = 0;
+    let state = {playing: false, position_sec: 0, server_time_ms: Date.now()};
+    let cues = [];
+    let currentCue = -1;
+    let speakCues = false;
+    let playbackEnabled = false;
+    let scheduleTimer;
+
+    function serverNowMs() {
+      // Use the Web Audio clock plus measured server offset, not Date.now(),
+      // so local wall-clock adjustments do not desynchronize open players.
+      return context.currentTime * 1000 + clockOffsetMs;
+    }
+    function desiredPosition() {
+      const elapsed = state.playing ? Math.max(0, serverNowMs() - state.server_time_ms) / 1000 : 0;
+      return Math.max(0, state.position_sec + elapsed);
+    }
+    function applyState(next) {
+      state = next;
+      if (mode === "audio" && audio.readyState >= 1) alignAudio();
+      if (!state.playing) audio.pause();
+      refreshCue();
+    }
+    function alignAudio() {
+      if (!playbackEnabled || mode !== "audio" || !Number.isFinite(audio.duration)) return;
+      const target = Math.min(desiredPosition(), audio.duration);
+      const drift = target - audio.currentTime;
+      if (Math.abs(drift) > .16) audio.currentTime = target;
+      if (state.playing && audio.paused) audio.play().catch(() => {});
+      if (!state.playing && !audio.paused) audio.pause();
+    }
+    function refreshCue() {
+      const position = desiredPosition();
+      let index = -1;
+      for (let i = 0; i < cues.length; i++) {
+        if (cues[i].time_sec <= position) index = i;
+        else break;
+      }
+      if (index >= 0 && index !== currentCue) {
+        currentCue = index;
+        cueView.textContent = cues[index].text;
+        cueTime.textContent = `At ${formatTime(cues[index].time_sec)} · ${state.playing ? "synced playback" : "paused"}`;
+        if (speakCues && "speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+          window.speechSynthesis.speak(new SpeechSynthesisUtterance(cues[index].text));
+        }
+      } else if (index < 0 && cues.length) {
+        cueView.textContent = "Ready — start the master player to follow along.";
+        cueTime.textContent = "";
+      }
+    }
+    function formatTime(value) {
+      const seconds = Math.max(0, Math.floor(value || 0));
+      return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    }
+    function connect() {
+      socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/sync/${sessionId}`);
+      socket.addEventListener("open", () => ping());
+      socket.addEventListener("message", event => {
+        const message = JSON.parse(event.data);
+        if (message.type === "pong" && Number.isFinite(message.client_time_ms)) {
+          const received = context.currentTime * 1000;
+          clockOffsetMs = message.server_time_ms - (message.client_time_ms + received) / 2;
+        }
+        if (message.type === "state") applyState(message);
+      });
+      socket.addEventListener("close", () => { document.querySelector("#subtitle").textContent = "Sync disconnected; retry by refreshing this page."; });
+    }
+    function ping() {
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({type: "ping", client_time_ms: context.currentTime * 1000}));
+      }
+    }
+    async function load() {
+      try {
+        const response = await fetch(`/api/sessions/${sessionId}`);
+        const manifest = await response.json();
+        if (!response.ok) throw new Error(manifest.detail || "Could not load session");
+        if (manifest.status !== "ready") throw new Error(`Session is ${manifest.status}${manifest.error ? `: ${manifest.error}` : ""}`);
+        const item = manifest.stems[stem];
+        if (!item) throw new Error("Unknown stem");
+        document.title = `${item.label} · Raag Sync Studio`;
+        document.querySelector("#title").textContent = item.label;
+        document.querySelector("#subtitle").textContent = mode === "guide"
+          ? "Time-synced practice guide"
+          : "Stem audio follows the shared studio clock";
+        cues = item.cues || [];
+        if (mode === "guide") audio.hidden = true;
+        else audio.src = item.audio_url;
+        if (mode === "guide") document.querySelector("#speak").hidden = false;
+        connect();
+        setInterval(ping, 2500);
+        scheduleTimer = setInterval(() => {
+          alignAudio();
+          refreshCue();
+          if (state.playing && mode === "audio" && !audio.paused) {
+            const drift = desiredPosition() - audio.currentTime;
+            audio.playbackRate = Math.abs(drift) > .025 ? Math.min(1.03, Math.max(.97, 1 + drift * .04)) : 1;
+          } else {
+            audio.playbackRate = 1;
+          }
+        }, 200);
+      } catch (error) {
+        errorView.textContent = error.message;
+      }
+    }
+    audio.addEventListener("loadedmetadata", alignAudio);
+    document.querySelector("#enable").addEventListener("click", async event => {
+      try {
+        await context.resume();
+        playbackEnabled = true;
+        if (mode === "audio") {
+          await audio.play();
+          audio.pause();
+          alignAudio();
+        }
+        event.currentTarget.hidden = true;
+      } catch (error) {
+        errorView.textContent = `Could not enable playback: ${error.message}`;
+      }
+    });
+    document.querySelector("#speak").addEventListener("click", event => {
+      speakCues = !speakCues;
+      event.currentTarget.textContent = `Speak cues: ${speakCues ? "on" : "off"}`;
+      if (!speakCues && "speechSynthesis" in window) window.speechSynthesis.cancel();
+    });
+    window.addEventListener("beforeunload", () => {
+      clearInterval(scheduleTimer);
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    });
+    load();
+  </script>
+</body>
+</html>

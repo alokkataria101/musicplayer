@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Raag Sync Studio</title>
+  <style>
+    :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #10131b; color: #eef0f7; }
+    body { max-width: 900px; margin: 0 auto; padding: 2rem 1.2rem; }
+    h1 { margin-bottom: .25rem; } .muted { color: #abb2c4; }
+    .card { background: #1b2030; border: 1px solid #30384c; border-radius: 14px; padding: 1.2rem; margin: 1rem 0; }
+    button, input, a.button { border: 0; border-radius: 8px; padding: .65rem .9rem; font: inherit; }
+    button, a.button { background: #a9e3cb; color: #14251e; cursor: pointer; font-weight: 700; text-decoration: none; }
+    input[type=file] { max-width: 100%; } input[type=range] { width: min(100%, 620px); padding: 0; }
+    audio { display: none; } li { margin: .55rem 0; } a { color: #a9e3cb; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: .8rem; }
+    #message { white-space: pre-wrap; } .error { color: #ff9a9a; }
+  </style>
+</head>
+<body>
+  <h1>Raag Sync Studio</h1>
+  <p class="muted">Separate a Hindi song, practice each stem, and keep every open player in sync.</p>
+  <section id="upload" class="card">
+    <h2>Start a session</h2>
+    <form id="upload-form">
+      <input id="audio-file" type="file" accept=".mp3,.wav,audio/mpeg,audio/wav" required>
+      <button type="submit">Upload and separate</button>
+    </form>
+    <p id="upload-status" class="muted" aria-live="polite"></p>
+    <p class="muted">MP3 or WAV, up to 500 MiB. Separation may take a few minutes on CPU.</p>
+  </section>
+  <main id="session" hidden>
+    <section class="card">
+      <h2 id="song-title">Session</h2>
+      <p id="message" class="muted">Loading session…</p>
+      <div id="metrics" class="muted"></div>
+      <div class="row">
+        <button id="play">Play all</button>
+        <button id="pause">Pause all</button>
+        <label>Seek <input id="seek" type="range" min="0" max="100" value="0" step=".1"></label>
+        <span id="clock">0:00</span>
+      </div>
+      <audio id="master" preload="metadata"></audio>
+    </section>
+    <section class="card">
+      <h2>Practice links</h2>
+      <p class="muted">Open links in separate tabs or share them. Playback state follows this master controller.</p>
+      <ul id="links"></ul>
+    </section>
+  </main>
+  <script>
+    const pathParts = location.pathname.split("/").filter(Boolean);
+    const sessionId = pathParts[0] === "studio" ? pathParts[1] : null;
+    const uploadForm = document.querySelector("#upload-form");
+    const message = document.querySelector("#message");
+    const sessionPanel = document.querySelector("#session");
+    const master = document.querySelector("#master");
+    let socket;
+    let ignoreMasterEvents = false;
+    let duration = 0;
+
+    function showError(text) {
+      message.textContent = text;
+      message.classList.add("error");
+      const uploadStatus = document.querySelector("#upload-status");
+      uploadStatus.textContent = text;
+      uploadStatus.classList.add("error");
+    }
+    function formatTime(seconds) {
+      const value = Math.max(0, Math.floor(seconds || 0));
+      return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
+    }
+    function send(type) {
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({type, position_sec: master.currentTime || 0}));
+      }
+    }
+    function applyState(state) {
+      if (!Number.isFinite(state.position_sec)) return;
+      ignoreMasterEvents = true;
+      const drift = Math.abs(master.currentTime - state.position_sec);
+      if (drift > .18) master.currentTime = state.position_sec;
+      if (state.playing) master.play().catch(() => {});
+      else master.pause();
+      setTimeout(() => { ignoreMasterEvents = false; }, 0);
+    }
+    function connect(session) {
+      socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/sync/${session}`);
+      socket.addEventListener("message", event => {
+        const state = JSON.parse(event.data);
+        if (state.type === "state") applyState(state);
+      });
+      socket.addEventListener("close", () => { message.textContent = "Sync connection closed. Refresh to reconnect."; });
+    }
+    async function loadSession() {
+      sessionPanel.hidden = false;
+      document.querySelector("#upload").hidden = true;
+      try {
+        const response = await fetch(`/api/sessions/${sessionId}`);
+        if (!response.ok) throw new Error((await response.json()).detail || "Session not found");
+        const manifest = await response.json();
+        document.querySelector("#song-title").textContent = manifest.source_filename || "Practice session";
+        if (manifest.status === "failed") throw new Error(manifest.error || "Audio processing failed");
+        if (manifest.status !== "ready") {
+          message.textContent = `Processing: ${manifest.status}. This page will refresh automatically.`;
+          setTimeout(loadSession, 2500);
+          return;
+        }
+        message.textContent = (manifest.warnings || []).join("\n") || "Ready. All linked players share this session clock.";
+        duration = manifest.analysis.duration_sec;
+        document.querySelector("#metrics").textContent =
+          `Estimated ${manifest.analysis.bpm} BPM · ${manifest.analysis.beats.length} beats · ${manifest.analysis.onsets.length} onsets · sections are practice estimates`;
+        master.src = manifest.original_audio_url;
+        document.querySelector("#seek").max = duration;
+        document.querySelector("#links").replaceChildren(...Object.entries(manifest.stems).map(([stem, item]) => {
+          const li = document.createElement("li");
+          const label = item.label || stem;
+          li.innerHTML = `<strong>${label}</strong> — <a href="/play/${sessionId}/${stem}?mode=audio" target="_blank" rel="noopener">Audio</a> · <a href="/play/${sessionId}/${stem}?mode=guide" target="_blank" rel="noopener">Practice guide</a>`;
+          return li;
+        }));
+        connect(sessionId);
+      } catch (error) {
+        showError(error.message);
+      }
+    }
+    uploadForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      const file = document.querySelector("#audio-file").files[0];
+      if (!file) return;
+      document.querySelector("#upload-status").textContent = "Uploading…";
+      const form = new FormData();
+      form.append("file", file);
+      try {
+        const response = await fetch("/api/sessions", {method: "POST", body: form});
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || "Upload failed");
+        location.href = result.studio_url;
+      } catch (error) {
+        showError(error.message);
+      }
+    });
+    document.querySelector("#play").addEventListener("click", () => { master.play().catch(() => {}); send("play"); });
+    document.querySelector("#pause").addEventListener("click", () => { master.pause(); send("pause"); });
+    document.querySelector("#seek").addEventListener("input", event => {
+      master.currentTime = Number(event.target.value);
+      document.querySelector("#clock").textContent = formatTime(master.currentTime);
+    });
+    document.querySelector("#seek").addEventListener("change", () => send("seek"));
+    master.addEventListener("timeupdate", () => {
+      if (document.activeElement !== document.querySelector("#seek")) {
+        document.querySelector("#seek").value = master.currentTime;
+      }
+      document.querySelector("#clock").textContent = formatTime(master.currentTime);
+    });
+    master.addEventListener("play", () => { if (!ignoreMasterEvents) send("play"); });
+    master.addEventListener("pause", () => { if (!ignoreMasterEvents) send("pause"); });
+    if (sessionId) loadSession();
+  </script>
+</body>
+</html>
