@@ -26,7 +26,7 @@
   </section>
   <p><a href="/">Open Raag Sync Studio</a></p>
   <script>
-    const [, sessionId, stem] = location.pathname.split("/");
+    const [route, sessionId, stem] = location.pathname.split("/").filter(Boolean);
     const mode = new URLSearchParams(location.search).get("mode") || "audio";
     const audio = document.querySelector("#audio");
     const cueView = document.querySelector("#cue");
@@ -109,6 +109,9 @@
     }
     async function load() {
       try {
+        if (route !== "play" || !sessionId || !stem) {
+          throw new Error("Invalid player URL");
+        }
         const response = await fetch(`/api/sessions/${sessionId}`);
         const manifest = await response.json();
         if (!response.ok) throw new Error(manifest.detail || "Could not load session");
